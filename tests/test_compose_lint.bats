@@ -17,7 +17,7 @@ setup() {
 
 teardown() {
   rm -rf "$PRIV"
-  unset GRID_PRIVATE_ROLES_DIR GRID_AUTHORED_ROLES_FILE
+  unset GRID_PRIVATE_ROLES_DIR GRID_PRIVATE_STACKS_DIR GRID_AUTHORED_ROLES_FILE
   common_teardown
 }
 
@@ -213,6 +213,72 @@ EOT
   GRID_PRIVATE_ROLES_DIR= HOME="$fakehome" run "$PY" "$COMPOSE" --lint-roles
   [ "$status" -eq 0 ]
   rm -rf "$fakehome"
+}
+
+# --- private stacks ---------------------------------------------------------------
+
+# make_stack <stacks dir> <name> <fragment text>
+make_stack() {
+  mkdir -p "$1/$2"
+  printf 'name: %s\nfragments: [STACK.md]\n' "$2" > "$1/$2/stack.yaml"
+  printf '%s\n' "$3" > "$1/$2/STACK.md"
+}
+
+@test "private stacks resolve from the fallback dir or GRID_PRIVATE_STACKS_DIR, and win over public" {
+  local home out other; home=$(mktemp -d); out=$(mktemp -d); other=$(mktemp -d)
+  make_stack "$home/.the-grid-private/stacks" lamp fallback-canary     # shadows the public lamp
+  make_stack "$other" zz-stack override-canary
+  cfg_with_list stacks '[lamp]'
+  unset GRID_PRIVATE_STACKS_DIR
+  HOME="$home" run "$PY" "$COMPOSE" "$CFG" --target claude-code --out "$out"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -rq fallback-canary "$out"
+  rm -rf "$(dirname "$CFG")"
+  cfg_with_list stacks '[zz-stack]'
+  GRID_PRIVATE_STACKS_DIR="$other" HOME="$home" run "$PY" "$COMPOSE" "$CFG" --target claude-code --out "$out"
+  echo "$output"
+  [ "$status" -eq 0 ]
+  grep -rq override-canary "$out"
+  rm -rf "$home" "$out" "$other" "$(dirname "$CFG")"
+}
+
+@test "an EMPTY GRID_PRIVATE_STACKS_DIR or GRID_PRIVATE_ROLES_DIR disables private stacks" {
+  local home out var; home=$(mktemp -d); out=$(mktemp -d)
+  make_stack "$home/.the-grid-private/stacks" lamp fallback-canary
+  cfg_with_list stacks '[lamp]'
+  for var in GRID_PRIVATE_STACKS_DIR GRID_PRIVATE_ROLES_DIR; do
+    run env "$var=" HOME="$home" "$PY" "$COMPOSE" "$CFG" --target claude-code --out "$out"
+    echo "$var: $output"
+    [ "$status" -eq 0 ]
+    ! grep -rq fallback-canary "$out" || false
+  done
+  rm -rf "$home" "$out" "$(dirname "$CFG")"
+}
+
+@test "private stacks: a symlink, an outside fragment and a bad GRID_PRIVATE_STACKS_DIR are refused" {
+  local sb out; sb=$(mktemp -d); out=$(mktemp -d)
+  make_stack "$sb/real" lamp linked-canary
+  mkdir "$sb/stacks"
+  ln -s "$sb/real/lamp" "$sb/stacks/lamp"       # must not fall back to the public lamp
+  cfg_with_list stacks '[lamp]'
+  GRID_PRIVATE_STACKS_DIR="$sb/stacks" run "$PY" "$COMPOSE" "$CFG" --target claude-code --out "$out"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"symlink"* ]]
+  rm "$sb/stacks/lamp"
+  make_stack "$sb/stacks" lamp ok
+  printf 'name: lamp\nfragments: [../../outside.md]\n' > "$sb/stacks/lamp/stack.yaml"
+  printf 'secret-canary\n' > "$sb/outside.md"
+  GRID_PRIVATE_STACKS_DIR="$sb/stacks" run "$PY" "$COMPOSE" "$CFG" --target claude-code --out "$out"
+  echo "$output"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"E_STACK_FRAGMENT"* ]]
+  [ -z "$(ls -A "$out")" ]
+  GRID_PRIVATE_STACKS_DIR="$sb/nonexistent" run "$PY" "$COMPOSE" "$CFG" --target claude-code --out "$out"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"GRID_PRIVATE_STACKS_DIR not found"* ]]
+  rm -rf "$sb" "$out" "$(dirname "$CFG")"
 }
 
 # bare_names: true names Claude Code skills/agents '<role>'; default keeps '<slug>-<role>'.

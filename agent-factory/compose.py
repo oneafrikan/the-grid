@@ -98,6 +98,18 @@ if _PRIVATE_ROLES_DIR and not Path(_PRIVATE_ROLES_DIR).expanduser().is_dir():
     sys.exit(f"GRID_PRIVATE_ROLES_DIR not found: {_PRIVATE_ROLES_DIR}")
 PRIVATE_ROLES_DIR = Path(_PRIVATE_ROLES_DIR).expanduser().resolve() if _PRIVATE_ROLES_DIR else None
 
+# Private stacks mirror private roles: GRID_PRIVATE_STACKS_DIR if set (EMPTY disables), else
+# ~/.the-grid-private/stacks if that dir exists, else none. An EMPTY GRID_PRIVATE_ROLES_DIR (what
+# public builds and tests set) turns private stacks off too, whatever the stacks variable says, so
+# private overlay text cannot reach a committed artefact.
+_PRIVATE_STACKS_DIR = "" if os.environ.get("GRID_PRIVATE_ROLES_DIR") == "" else os.environ.get("GRID_PRIVATE_STACKS_DIR")
+if _PRIVATE_STACKS_DIR is None and (Path.home() / ".the-grid-private" / "stacks").is_dir():
+    _PRIVATE_STACKS_DIR = str(Path.home() / ".the-grid-private" / "stacks")
+if _PRIVATE_STACKS_DIR and not Path(_PRIVATE_STACKS_DIR).expanduser().is_dir():
+    sys.exit(f"GRID_PRIVATE_STACKS_DIR not found: {_PRIVATE_STACKS_DIR}")
+# absolute(), not resolve(): a symlinked stacks/ root must stay visible to the symlink refusal.
+PRIVATE_STACKS_DIR = Path(_PRIVATE_STACKS_DIR).expanduser().absolute() if _PRIVATE_STACKS_DIR else None
+
 # Names that become path components of generated output. fullmatch, not match: `$` in a
 # pattern also accepts a trailing newline. The length cap keeps a name inside NAME_MAX
 # once a slug prefix and suffix are added.
@@ -116,6 +128,19 @@ def role_dir(role: str) -> Path:
     if PRIVATE_ROLES_DIR and (PRIVATE_ROLES_DIR / role).is_dir():
         return PRIVATE_ROLES_DIR / role
     return ROLES_DIR / role
+
+
+def stack_base(name: str) -> Path:
+    """The stacks/ tree a stack name resolves from: the private one if it holds the name, else
+    STACKS_DIR. A private symlink counts as holding it, so it is refused by load_config rather
+    than silently replaced by a public stack of the same name."""
+    if PRIVATE_STACKS_DIR:
+        candidate = PRIVATE_STACKS_DIR / name
+        if candidate.is_symlink() or candidate.is_dir():
+            return PRIVATE_STACKS_DIR
+    return STACKS_DIR
+
+
 OPENCLAW_DIR = HERE / "openclaw"
 OPENCLAW_TEMPLATES_DIR = OPENCLAW_DIR / "templates" / "orchestrator"
 
@@ -369,9 +394,10 @@ def load_config(path: Path) -> dict:
         if not isinstance(agent.get("bare", False), bool):
             errors.append(f"{where}: bare must be true/false")
 
-        # stacks:/skills: names become read paths (STACKS_DIR / name), so each must be a plain
+        # stacks:/skills: names become read paths (<base> / name), so each must be a plain
         # kebab-case name (same rule as `project`) BEFORE any path is built from it.
-        for key, base, code in (("stacks", STACKS_DIR, "E_STACK_NAME"), ("skills", SKILLS_DIR, "E_SKILL_NAME")):
+        for key, base_of, code in (("stacks", stack_base, "E_STACK_NAME"),
+                                   ("skills", lambda _name: SKILLS_DIR, "E_SKILL_NAME")):
             names = agent.get(key, []) or []
             if not isinstance(names, list):
                 errors.append(f"{where}: {code}: `{key}` must be a list of names")
@@ -380,7 +406,7 @@ def load_config(path: Path) -> dict:
                 if not (isinstance(name, str) and PROJECT_RE.fullmatch(name)):
                     errors.append(f"{where}: {code}: {key} entry {name!r} must be lowercase "
                                   f"kebab-case, at most 64 chars (no paths, '..' or control characters)")
-                elif (base / name).is_symlink() or base.is_symlink():
+                elif ((base := base_of(name)) / name).is_symlink() or base.is_symlink():
                     # a linked stack/skill dir would read (and bundle) content from outside the repo
                     errors.append(f"{where}: {code}: {key[:-1]} '{name}' is reached through a symlink "
                                   f"at {base / name if (base / name).is_symlink() else base}; "
@@ -444,7 +470,8 @@ def render_stack_overlay(stacks: list[str]) -> str:
 
     sections = ["", "---", "", "## Stack overlays", ""]
     for stack in stacks:
-        meta = yaml.safe_load(_read(STACKS_DIR / stack / "stack.yaml")) or {}
+        root = stack_base(stack) / stack
+        meta = yaml.safe_load(_read(root / "stack.yaml")) or {}
         sections.append(f"### {meta.get('name', stack)}")
         summary = (meta.get("summary") or "").strip()
         if summary:
@@ -453,10 +480,10 @@ def render_stack_overlay(stacks: list[str]) -> str:
             # A fragment is read into the generated agent file: it must stay inside its own
             # stack dir (no '..', absolute path or symlink out), else refuse rather than read.
             if not isinstance(fragment, str) or "\0" in fragment or not (
-                    STACKS_DIR / stack / fragment).resolve().is_relative_to((STACKS_DIR / stack).resolve()):
+                    root / fragment).resolve().is_relative_to(root.resolve()):
                 sys.exit(f"E_STACK_FRAGMENT: stack {stack!r}: fragment {str(fragment)!r} "
                          f"is outside the stack dir")
-            frag_path = STACKS_DIR / stack / fragment
+            frag_path = root / fragment
             if frag_path.is_file():
                 sections.extend(["", _read(frag_path).rstrip()])
         sections.append("")
